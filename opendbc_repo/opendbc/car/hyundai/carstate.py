@@ -3,6 +3,7 @@ import copy
 import math
 import numpy as np
 import ast
+import time
 
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs, DT_CTRL
@@ -16,6 +17,7 @@ from opendbc.car.hyundai.navi_speedcam import SpeedcamPolicy
 from opendbc.car.hyundai.navi_turn import NaviTurn
 from opendbc.car.hyundai.section_average import SectionAverage
 from opendbc.car.hyundai.steering_touch import HyundaiSteeringTouch
+from opendbc.car.hyundai.usb_navi_tbt import UsbNaviTbtReceiver, pe02_to_tbt_values, extrapolate_distance
 from opendbc.car.hyundai.rear_gap import ev4_rear_targets, tbt_bsd_inputs
 from opendbc.car.hyundai.canfd_signals import (
   SteeringRateSign, ev4_drive_power_estimate, ev4_lane_position, ev4_mainline_lane_count, ev4_stop_motion, fresh_values, front_bsd,
@@ -572,6 +574,12 @@ class CarState(CarStateBase):
     self.vehicleNaviProfileTimestamp = 0
     self.vehicleNaviProfile4b8Timestamp = 0
     self.vehicleNaviAvailable = False
+    # Phone vNAVI USB TBT gate (UsbNaviTbt, default off): UDP 7001 receiver.
+    # Independent of SsikssikJetlink (model link); stock CAN TBT wins when present.
+    self.usb_navi_tbt = UsbNaviTbtReceiver() if self.op_params.get_bool("UsbNaviTbt") else None
+    if self.usb_navi_tbt is not None:
+      self.usb_navi_tbt.start()
+    self._usb_navi_shadow_log_ts = 0.0
     self.vehicleNaviRouteResetTimestamp = 0
     self.vehicleNaviRouteState = 0
     self.vehicleNaviRoutePathIndex = None
@@ -1105,7 +1113,43 @@ class CarState(CarStateBase):
       self.main_enabled = not self.main_enabled
 
     ret.vehicleGps = self.vehicle_gps.update(cp, ret.vEgoRaw, ret.gearShifter == GearShifter.reverse)
+    self._apply_usb_navi_tbt(ret)
     return ret
+
+
+  def _apply_usb_navi_tbt(self, ret):
+    """Phone vNAVI USB TBT -> vehicleNaviTurnInfo (ATC input), fail-closed.
+
+    Stock CAN TBT wins: if CAN already supplies turn info, USB is ignored.
+    While FIELD_MAP in usb_navi_tbt.py is empty (pe02 field order unconfirmed),
+    this only marks availability and shadow-logs raw packets 1 Hz so the field
+    mapping can be confirmed from real logs. Once FIELD_MAP is filled, decoded
+    turns feed the same vehicleNaviTurnInfo/Distance path SsikssikServ ATC reads.
+    """
+    if self.usb_navi_tbt is None:
+      return
+    if int(getattr(ret, "vehicleNaviTurnInfo", -1)) >= 0:
+      return
+    snap = self.usb_navi_tbt.snapshot()
+    if snap is None:
+      return
+    ret.vehicleNaviAvailable = True
+    decoded = None
+    if "pe02" in snap:
+      values = pe02_to_tbt_values(snap["pe02"])
+      decoded = self._decode_vehicle_navi_tbt(values) if values else None
+    if decoded is not None:
+      dist_m = extrapolate_distance(decoded["dist_m"], snap["pe02"].get("_age_s", 0.0),
+                                    float(getattr(ret, "vEgo", 0.0)))
+      ret.vehicleNaviTurnInfo = decoded["turn_info"]
+      ret.vehicleNaviTurnDistance = dist_m
+      ret.vehicleNaviTurnNextDistance = decoded["next_dist_m"]
+      ret.vehicleNaviTurnDisplayType = decoded["display_type"]
+      ret.vehicleNaviTurnSource = 1  # explicit TBT, same as stock CAN 0x2A3
+    now = time.monotonic()
+    if now - self._usb_navi_shadow_log_ts >= 1.0:
+      self._usb_navi_shadow_log_ts = now
+      cloudlog.info(f"usb_navi_tbt shadow types={sorted(snap)} decoded={decoded} raw={snap}")
 
   @staticmethod
   def _vehicle_speed_camera_distance_time(raw_value):
